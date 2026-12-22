@@ -448,7 +448,11 @@ static int luv_new_thread(lua_State* L) {
 
   thread->notify.data = thread;
   thread->ref = LUA_NOREF;
-  thread->L = L;
+  // Use the loop's main Lua state, not the (possibly coroutine) state that
+  // happened to call uv.new_thread(): a coroutine's lua_State can be garbage
+  // collected before luv_thread_notify_close_cb() runs, and luaL_unref() on
+  // it would read freed memory.
+  thread->L = ctx->L != NULL ? ctx->L : L;
   ret = uv_async_init(ctx->loop, &thread->notify, luv_thread_exit_cb);
   if (ret < 0)
     return luv_error(L, ret);
