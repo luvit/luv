@@ -2691,7 +2691,8 @@ it.
   - `recursive`: `boolean` or `nil` (default: `false`)
 - `callback`: `callable`
   - `err`: `nil` or `string`
-  - `filename`: `string`
+  - `filename`: `string` or `nil`. For a directory watch, the string is relative
+    to the watched directory. `nil` means the file name could not be determined.
   - `events`: `table`
     - `change`: `boolean` or `nil`
     - `rename`: `boolean` or `nil`
