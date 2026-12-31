@@ -23,6 +23,8 @@ typedef struct {
   int len;
   int argc;
   luv_thread_arg_t args;
+  char* err;         /* error raised by the thread entry, or NULL */
+  int report;        /* the main state has a callback error handler */
 
   // private fields, avoid thread be released before it done
   lua_State *L;
@@ -343,6 +345,8 @@ static luv_thread_t* luv_check_thread(lua_State* L, int index) {
 static int luv_thread_gc(lua_State* L) {
   luv_thread_t* tid = luv_check_thread(L, 1);
   free(tid->code);
+  free(tid->err);
+  tid->err = NULL;
   luv_thread_arg_clear(L, &tid->args, LUVF_THREAD_SIDE_MAIN);
   return 0;
 }
@@ -363,17 +367,37 @@ static void luv_thread_cb(void* varg) {
   lua_pushboolean(L, 1);
   lua_setglobal(L, "_THREAD");
 
+  // This Lua state is not the one that created the thread, and it may even be
+  // shared with other threads, so an error of the thread entry can only be
+  // reported in the main state when a callback error handler is installed
+  // there: it is captured here and carried over by luv_thread_exit_cb().
+  // Without such a handler the error is reported here, as luv always did.
+
   //push lua function, thread entry
   if (luaL_loadbuffer(L, thd->code, thd->len, "=thread") == 0) {
     //push parameter for real thread function
     int i = luv_thread_arg_push(L, &thd->args, LUVF_THREAD_SIDE_CHILD);
 
-    ctx->thrd_pcall(L, i, 0, 0);
+    if (thd->report)
+      luv_capture_errors(L, 1);
+    ctx->thrd_pcall(L, i, 0, LUVF_CALLBACK_NOEXIT);
+    if (thd->report) {
+      luv_capture_errors(L, 0);
+      thd->err = luv_take_captured_error(L);
+    }
     luv_thread_arg_clear(L, &thd->args, LUVF_THREAD_SIDE_CHILD);
   } else {
-    fprintf(stderr, "Uncaught Error in thread: %s\n", lua_tostring(L, -1));
-    //pop errmsg
-    lua_pop(L, 1);
+    luv_thread_arg_clear(L, &thd->args, LUVF_THREAD_SIDE_CHILD);
+    // The chunk did not compile: the load error is the error of the thread
+    // entry itself.
+    if (thd->report) {
+      luv_capture_errors(L, 1);
+      luv_uncaught_error(L, "thread");
+      luv_capture_errors(L, 0);
+      thd->err = luv_take_captured_error(L);
+    } else {
+      luv_uncaught_error(L, "thread");
+    }
   }
 
   uv_async_send(&thd->notify);
@@ -393,6 +417,17 @@ static void luv_thread_notify_close_cb(uv_handle_t *handle) {
 }
 
 static void luv_thread_exit_cb(uv_async_t* handle) {
+  luv_thread_t* thd = (luv_thread_t*)handle->data;
+
+  // The thread entry has finished: report the error it raised in the main
+  // state, this is where the callback error handler lives.
+  if (thd->err) {
+    lua_pushstring(thd->L, thd->err);
+    luv_uncaught_error(thd->L, "thread");
+    free(thd->err);
+    thd->err = NULL;
+  }
+
   uv_close((uv_handle_t*)handle, luv_thread_notify_close_cb);
 }
 
@@ -453,6 +488,7 @@ static int luv_new_thread(lua_State* L) {
   // collected before luv_thread_notify_close_cb() runs, and luaL_unref() on
   // it would read freed memory.
   thread->L = ctx->L != NULL ? ctx->L : L;
+  thread->report = luv_has_errhandler(L);
   ret = uv_async_init(ctx->loop, &thread->notify, luv_thread_exit_cb);
   if (ret < 0)
     return luv_error(L, ret);

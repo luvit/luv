@@ -84,6 +84,7 @@ are relevant to behavior seen in the Lua module.
 
 - [Constants][]
 - [Error Handling][]
+- [Callback Errors][]
 - [Version Checking][]
 - [`uv_loop_t`][] — Event loop
 - [`uv_req_t`][] — Base request
@@ -315,6 +316,66 @@ Below is a list of known error names and error strings. See libuv's
 - `EFTYPE`: inappropriate file type or format.
 - `EILSEQ`: illegal byte sequence.
 - `ESOCKTNOSUPPORT`: socket type not supported.
+
+## Callback Errors
+
+[Callback Errors]: #callback-errors
+
+Errors raised inside a callback are caught by luv. By default they are only
+reported on stderr, as `Uncaught Error: ...` followed by a traceback, and the
+callback simply does not run any further: **the Lua side cannot observe them**,
+the exit code of the process does not change and the event loop keeps running.
+
+`uv.set_callback_error_handler` gives the Lua side a way to see these errors.
+When no handler is installed, nothing changes.
+
+### `uv.set_callback_error_handler([handler])`
+
+**Parameters:**
+- `handler`: `callable` or `nil` called with the error object; `nil` uninstalls the current handler
+  - `err`: `nil` or `string` the error object of the failing callback
+
+Install `handler` as the callback error handler of the current Lua state and
+return the previously installed handler (`nil` when there was none), so that
+a caller can restore it:
+
+```lua
+local previous = uv.set_callback_error_handler(function (err)
+  -- err is the error object of the failing callback
+end)
+-- ...
+uv.set_callback_error_handler(previous)
+```
+
+When a callback raises an error, `handler` is called with the error object and
+the error is no longer printed to stderr. The error object is whatever was
+raised: `error("boom")` gives the message together with the traceback luv
+always produced, `error({ ... })` gives the table itself. Every callback is
+covered (timer, stream, `uv.walk`, request callbacks such as `uv.fs_stat`,
+the work callback of `uv.new_work` and the entry of `uv.new_thread`, ...)
+since they all go through the same code path.
+
+When `handler` raises an error itself, that error is reported on stderr as
+`Uncaught Error in callback error handler: ...` and the original error is then
+reported the default way. The handler is never called recursively.
+
+Pass `nil`, or no argument at all, to uninstall the handler.
+
+**Notes:**
+
+- The handler belongs to the Lua state that installed it. A work or thread
+  callback runs on another Lua state, which may even run on another thread,
+  so its error cannot be handed over there: it is carried back to the Lua
+  state that installed the handler and reported there, when the worker
+  finished. The handler is therefore always called on the thread of the event
+  loop, after the callback returned.
+- Errors which are not runtime errors, such as running out of memory, are not
+  handed to the handler either: they are reported on stderr as
+  `System Error: ...`.
+- An embedding application that installs its own routine with
+  `luv_set_callback` replaces the routine that holds this hook entirely.
+
+**Returns:** the previously installed handler, or `nil`
 
 ## Version Checking
 
@@ -3660,6 +3721,11 @@ Queues a work request which will run `work_callback` in a new Lua state in a
 thread from the threadpool with any additional arguments from `...`. Values
 returned from `work_callback` are passed to `after_work_callback`, which is
 called in the main loop thread.
+
+When `work_callback` raises an error, `after_work_callback` is called with a
+single argument instead: the error message, with the traceback of the work
+callback. The error is also reported to the callback error handler of the
+main state, see [Callback Errors][].
 
 **Returns:** `boolean` or `fail`
 

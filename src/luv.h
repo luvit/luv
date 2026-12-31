@@ -77,6 +77,10 @@
 #define LUVF_CALLBACK_NOTRACEBACK  0x02       // Don't traceback when error
 #define LUVF_CALLBACK_NOERRMSG     0x04       // Don't output err message
 
+#ifndef LUVF_CALLBACK_FLAGS
+#define LUVF_CALLBACK_FLAGS LUVF_CALLBACK_NOEXIT
+#endif
+
 /* Prototype of external callback routine.
  * The caller and the implementer exchanges data by the lua vm stack.
  * The caller push a lua function and nargs values onto the stack, then call it.
@@ -101,6 +105,35 @@ LUALIB_API int luv_cfpcall(lua_State* L, int nargs, int nresult, int flags);
 
 /* Default implementation of thread entry function */
 LUALIB_API int luv_cfcpcall(lua_State* L, lua_CFunction func, void* ud, int flags);
+
+/* Report an error that was not raised by luv_cfpcall(), for instance when
+ * loading the chunk of a work or thread callback failed.  The error object is
+ * expected on the top of the stack: it is handed over to the handler
+ * installed with uv.set_callback_error_handler() when the given Lua state has
+ * one, otherwise it is printed to stderr as "Uncaught Error in <where>: ...".
+ * The error object is popped off the stack in both cases.
+ */
+LUALIB_API void luv_uncaught_error(lua_State* L, const char* where);
+
+/* A work or thread callback runs on a Lua state that is not the one that
+ * installed the handler of uv.set_callback_error_handler(), and it may run on
+ * another thread, so its error cannot be reported from there.  Start
+ * capturing the errors raised on such a state with luv_capture_errors(L, 1),
+ * stop capturing and restore the previous handler with
+ * luv_capture_errors(L, 0), then collect the error with
+ * luv_take_captured_error() and report it in the main state (the error object
+ * is only stored, nothing is reported while capturing).
+ */
+LUALIB_API void luv_capture_errors(lua_State* L, int enable);
+
+/* The error captured on the given Lua state as a malloc'd string, which the
+ * caller has to free, or NULL when nothing was captured.
+ */
+LUALIB_API char* luv_take_captured_error(lua_State* L);
+
+/* Whether the given Lua state has a callback error handler installed
+ */
+LUALIB_API int luv_has_errhandler(lua_State* L);
 
 typedef struct {
   uv_loop_t*   loop;        /* main loop */

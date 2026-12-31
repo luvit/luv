@@ -442,6 +442,9 @@ static const luaL_Reg luv_functions[] = {
   {"metrics_info", luv_metrics_info},
 #endif
 
+  // luv.c
+  {"set_callback_error_handler", luv_set_callback_error_handler},
+
   {NULL, NULL}
 };
 
@@ -719,6 +722,132 @@ static void luv_req_init(lua_State* L) {
   lua_pop(L, 1);
 }
 
+// Registry key of the error captured instead of being reported, see
+// luv_capture_errors()
+static const char* luv_capture_key = "luv_callback_error_capture";
+// Registry key of the handler that capturing temporarily replaces
+static const char* luv_captured_handler_key = "luv_callback_error_saved";
+
+// Registry key of the Lua side callback error handler
+static const char* luv_errhandler_key = "luv_callback_error_handler";
+
+// Hand the error object on the top of the stack to the handler installed with
+// uv.set_callback_error_handler(), if any. The error object is left on the
+// stack and the stack is balanced no matter how the handler ends, so that the
+// caller can pop the error afterwards in every case.
+// Returns 1 when the handler took care of the error, and 0 when there is no
+// handler or when the handler failed itself (the default report is then used).
+static int luv_call_errhandler(lua_State* L) {
+  int errindex = lua_gettop(L);
+  int status;
+
+  lua_getfield(L, LUA_REGISTRYINDEX, luv_errhandler_key);
+  if (lua_isnil(L, -1)) {
+    lua_pop(L, 1);
+    return 0;
+  }
+
+  lua_pushvalue(L, errindex);
+  status = lua_pcall(L, 1, 0, 0);
+  if (status != LUA_OK) {
+    // The handler raised an error itself. It is called in protected mode, so
+    // there is no recursion here: report it and fall back to the default
+    // report of the original error.
+    fprintf(stderr, "Uncaught Error in callback error handler: %s\n",
+            luaL_tolstring(L, lua_absindex(L, -1), NULL));
+    lua_pop(L, 1); // Remove error string pushed by luaL_tolstring()
+    lua_pop(L, 1); // Remove the error raised by the handler
+  }
+
+  return status == LUA_OK;
+}
+
+// Report an error that was not raised by luv_cfpcall(), see luv.h
+LUALIB_API void luv_uncaught_error(lua_State* L, const char* where) {
+  if (!luv_call_errhandler(L)) {
+    fprintf(stderr, "Uncaught Error in %s: %s\n", where,
+            lua_tostring(L, lua_absindex(L, -1)));
+  }
+  lua_pop(L, 1);
+}
+
+// Install the handler that receives the errors raised by callbacks and return
+// the previously installed one, so that a caller can restore it later.
+// Called as uv.set_callback_error_handler(handler); a nil handler, or no
+// argument at all, uninstalls the current one.
+static int luv_set_callback_error_handler(lua_State* L) {
+  lua_getfield(L, LUA_REGISTRYINDEX, luv_errhandler_key); // Previous handler
+  if (lua_isnoneornil(L, 1)) {
+    lua_pushnil(L);
+  } else {
+    luv_check_callable(L, 1);
+    lua_pushvalue(L, 1);
+  }
+  lua_setfield(L, LUA_REGISTRYINDEX, luv_errhandler_key);
+  return 1;
+}
+
+// Error handler used while a work or thread callback runs. Such a callback
+// runs on a Lua state that is not the one that installed a handler, and it may
+// even run on another thread, so the error cannot be handed over here: it is
+// stored in the registry and carried over to the main state instead (see
+// luv_after_work_cb() and luv_thread_exit_cb()).
+static int luv_capture_errhandler(lua_State* L) {
+  lua_settop(L, 1);
+  lua_pushvalue(L, 1);
+  lua_setfield(L, LUA_REGISTRYINDEX, luv_capture_key);
+  return 0;
+}
+
+// Start (enable != 0) or stop capturing the errors raised on the given Lua
+// state instead of reporting them. The handler that capturing replaces is
+// remembered, so that stopping restores it. Errors are collected with
+// luv_take_captured_error().
+LUALIB_API void luv_capture_errors(lua_State* L, int enable) {
+  if (enable) {
+    lua_getfield(L, LUA_REGISTRYINDEX, luv_errhandler_key);
+    lua_setfield(L, LUA_REGISTRYINDEX, luv_captured_handler_key);
+    lua_pushcfunction(L, luv_capture_errhandler);
+  } else {
+    lua_getfield(L, LUA_REGISTRYINDEX, luv_captured_handler_key);
+    lua_pushnil(L);
+    lua_setfield(L, LUA_REGISTRYINDEX, luv_captured_handler_key);
+  }
+  lua_setfield(L, LUA_REGISTRYINDEX, luv_errhandler_key);
+}
+
+// Return the error captured on the given Lua state as a malloc'd string and
+// forget it, or NULL when nothing was captured. The caller owns the string.
+LUALIB_API char* luv_take_captured_error(lua_State* L) {
+  char* err = NULL;
+  size_t len;
+  const char* msg;
+
+  lua_getfield(L, LUA_REGISTRYINDEX, luv_capture_key);
+  if (!lua_isnil(L, -1)) {
+    msg = luaL_tolstring(L, -1, &len);
+    err = malloc(len + 1);
+    if (err) {
+      memcpy(err, msg, len);
+      err[len] = '\0';
+    }
+    lua_pop(L, 1); // Remove the string pushed by luaL_tolstring()
+    lua_pushnil(L);
+    lua_setfield(L, LUA_REGISTRYINDEX, luv_capture_key);
+  }
+  lua_pop(L, 1); // Remove the captured error object, or the nil
+  return err;
+}
+
+// Whether the given Lua state has a callback error handler installed
+LUALIB_API int luv_has_errhandler(lua_State* L) {
+  int has;
+  lua_getfield(L, LUA_REGISTRYINDEX, luv_errhandler_key);
+  has = !lua_isnil(L, -1);
+  lua_pop(L, 1);
+  return has;
+}
+
 // Call lua function, will pop nargs values from top of vm stack and push some
 // values according to nresults. When error occurs, it will print error message
 // to stderr, and memory allocation error will cause exit.
@@ -756,9 +885,14 @@ LUALIB_API int luv_cfpcall(lua_State* L, int nargs, int nresult, int flags) {
   case LUA_ERRERR:
   default:
     if ((flags & LUVF_CALLBACK_NOERRMSG) == 0) {
-      fprintf(stderr, "Uncaught Error: %s\n",
-              luaL_tolstring(L, lua_absindex(L, -1), NULL));
-      lua_pop(L, 1); // Remove error string pushed by luaL_tolstring()
+      // Prefer the handler installed by uv.set_callback_error_handler(); when
+      // there is none, or when the handler failed itself, report like luv
+      // always did.
+      if (!luv_call_errhandler(L)) {
+        fprintf(stderr, "Uncaught Error: %s\n",
+                luaL_tolstring(L, lua_absindex(L, -1), NULL));
+        lua_pop(L, 1); // Remove error string pushed by luaL_tolstring()
+      }
     }
     if ((flags & LUVF_CALLBACK_NOEXIT) == 0)
       exit(-1);
