@@ -3189,7 +3189,7 @@ local uv_fs_event_t = {}
 function uv.new_fs_event() end
 
 --- @alias uv.fs_event_start.callback
---- | fun(err: string?, filename: string, events: { change: boolean?, rename: boolean? })
+--- | fun(err: string?, filename: string?, events: { change: boolean?, rename: boolean? })
 
 --- @class uv.fs_event_start.flags
 --- @field watch_entry boolean?
