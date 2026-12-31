@@ -106,6 +106,15 @@ LUALIB_API int luv_cfpcall(lua_State* L, int nargs, int nresult, int flags);
 /* Default implementation of thread entry function */
 LUALIB_API int luv_cfcpcall(lua_State* L, lua_CFunction func, void* ud, int flags);
 
+/* Report an error that was not raised by luv_cfpcall(), for instance when
+ * loading the chunk of a work or thread callback failed.  The error object is
+ * expected on the top of the stack: it is handed over to the handler
+ * installed with uv.set_callback_error_handler() when the given Lua state has
+ * one, otherwise it is printed to stderr as "Uncaught Error in <where>: ...".
+ * The error object is popped off the stack in both cases.
+ */
+LUALIB_API void luv_uncaught_error(lua_State* L, const char* where);
+
 typedef struct {
   uv_loop_t*   loop;        /* main loop */
   lua_State*   L;           /* main thread,ensure coroutines works */

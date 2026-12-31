@@ -371,9 +371,7 @@ static void luv_thread_cb(void* varg) {
     ctx->thrd_pcall(L, i, 0, LUVF_CALLBACK_NOEXIT);
     luv_thread_arg_clear(L, &thd->args, LUVF_THREAD_SIDE_CHILD);
   } else {
-    fprintf(stderr, "Uncaught Error in thread: %s\n", lua_tostring(L, -1));
-    //pop errmsg
-    lua_pop(L, 1);
+    luv_uncaught_error(L, "thread");
   }
 
   uv_async_send(&thd->notify);
