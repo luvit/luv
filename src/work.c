@@ -38,6 +38,8 @@ typedef struct {
 
   luv_thread_arg_t args;
   luv_thread_arg_t rets;
+  char* err;          /* error raised by the work callback, or NULL */
+  int report;         /* the main state has a callback error handler */
   int ref;            /* ref to luv_work_ctx_t, which create a new uv_work_t*/
 } luv_work_t;
 
@@ -87,10 +89,13 @@ static int luv_work_cb(lua_State* L) {
     lua_pushlstring(L, ctx->code, ctx->len);
     if (luaL_loadbuffer(L, ctx->code, ctx->len, "=pool") != 0)
     {
-      luv_uncaught_error(L, "work callback");
-      lua_pop(L, 1); // Remove the chunk code pushed as the cache key
-
-      lua_pushnil(L);
+      // The chunk does not compile: report the load error as the error of the
+      // work callback itself, so that it reaches the after_work callback and
+      // the callback error handler of the main state like any other error
+      // raised by the work callback.
+      lua_pushvalue(L, -1);
+      luv_thread_arg_clear(L, &work->args, LUVF_THREAD_SIDE_CHILD);
+      return lua_error(L);
     } else {
       lua_pushvalue(L, -1);
       lua_insert(L, lua_gettop(L) - 2);
@@ -183,12 +188,26 @@ static void luv_work_cb_wrapper(uv_work_t* req) {
   lua_State *L = luv_work_acquire_vm(work->ctx->vms);
   luv_ctx_t* lctx = luv_context(L);
 
+  // This Lua state is not the one that queued the work, and it may even be
+  // shared with other threads, so the error of the work callback is captured
+  // here and reported in the main state instead (see luv_after_work_cb()).
+  luv_capture_errors(L, 1);
+
   // If exit is called on a thread in the thread pool, abort is called in
   // uv__threadpool_cleanup, so exit is not called in luv_cfpcall.
   int i = lctx->thrd_cpcall(L, luv_work_cb, (void*)req, LUVF_CALLBACK_NOEXIT);
-  if (i != LUA_OK) {
+  luv_capture_errors(L, 0);
+  // The work callback runs in its own protected call, so its error does not
+  // end up in the result of the outer one: luv_work_cb() succeeds whenever the
+  // callback was called, no matter how it ended.
+  work->err = luv_take_captured_error(L);
+  if (i != LUA_OK || work->err) {
     luv_thread_arg_clear(L, &work->rets, LUVF_THREAD_MODE_ASYNC|LUVF_THREAD_SIDE_CHILD);
     luv_thread_arg_clear(L, &work->args, LUVF_THREAD_SIDE_CHILD);
+    // When the main state has no callback error handler, report the error the
+    // way luv always did: from the Lua state that ran the callback.
+    if (work->err && !work->report)
+      fprintf(stderr, "Uncaught Error: %s\n", work->err);
   }
 }
 
@@ -201,9 +220,27 @@ static void luv_after_work_cb(uv_work_t* req, int status) {
 
   (void)status;
 
+  if (work->err && work->report) {
+    // Report the error of the work callback in the main state, this is where
+    // the callback error handler installed by uv.set_callback_error_handler()
+    // lives.
+    lua_pushstring(L, work->err);
+    luv_uncaught_error(L, "work callback");
+  }
+
   lua_rawgeti(L, LUA_REGISTRYINDEX, ctx->after_work_cb);
-  i = luv_thread_arg_push(L, &work->rets, LUVF_THREAD_SIDE_MAIN);
+  if (work->err) {
+    // The work callback raised an error instead of returning values: it is the
+    // only argument of the after_work callback.
+    lua_pushstring(L, work->err);
+    i = 1;
+  } else {
+    i = luv_thread_arg_push(L, &work->rets, LUVF_THREAD_SIDE_MAIN);
+  }
   lctx->cb_pcall(L, i, 0, LUVF_CALLBACK_FLAGS);
+
+  free(work->err);
+  work->err = NULL;
 
   //ref down to ctx, up in luv_queue_work()
   luaL_unref(L, LUA_REGISTRYINDEX, work->ref);
@@ -255,6 +292,7 @@ static int luv_queue_work(lua_State* L) {
   int ret;
 
   memset(work, 0, sizeof(*work));
+  work->report = luv_has_errhandler(L);
   ret = luv_thread_arg_set(L, &work->args, 2, top, LUVF_THREAD_SIDE_MAIN); //clear in sub threads,luv_work_cb
   if (ret < 0) {
     luv_thread_arg_clear(L, &work->args, LUVF_THREAD_SIDE_MAIN);

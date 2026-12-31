@@ -123,6 +123,44 @@ return require('lib/tap')(function (test)
    assert(msg=="Error: thread arg not support type 'table' at 1")
   end)
 
+  test("test threadpool with an error in the work callback", function(print,p,expect,_uv)
+    local work_fn = function()
+      error("boom")
+    end
+    local after_work_fn = expect(function(err)
+      p(err)
+      -- The after_work callback used to receive nothing at all when the work
+      -- callback raised an error: it was only reported on stderr.
+      assert(type(err) == "string")
+      assert(err:find("boom", 1, true))
+    end)
+    local work_ctx = _uv.new_work(work_fn, after_work_fn)
+
+    assert(work_ctx:queue())
+  end)
+
+  test("test threadpool with an error in the work callback and an error handler", function(print,p,expect,_uv)
+    local got
+    local work_ctx = _uv.new_work(
+      function()
+        error("boom with handler")
+      end,
+      expect(function(err)
+        p(err)
+        assert(err:find("boom with handler", 1, true))
+      end)
+    )
+
+    _uv.set_callback_error_handler(function(err)
+      got = err
+    end)
+    assert(work_ctx:queue())
+    _uv.run()
+    p(got)
+    assert(got:find("boom with handler", 1, true))
+    _uv.set_callback_error_handler(nil)
+  end)
+
   test("test threadpool with invalid return value", function(print,p,expect,_uv)
     local work_fn = function() return {} end
     local after_work_fn = function() end

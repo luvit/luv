@@ -115,6 +115,26 @@ LUALIB_API int luv_cfcpcall(lua_State* L, lua_CFunction func, void* ud, int flag
  */
 LUALIB_API void luv_uncaught_error(lua_State* L, const char* where);
 
+/* A work or thread callback runs on a Lua state that is not the one that
+ * installed the handler of uv.set_callback_error_handler(), and it may run on
+ * another thread, so its error cannot be reported from there.  Start
+ * capturing the errors raised on such a state with luv_capture_errors(L, 1),
+ * stop capturing and restore the previous handler with
+ * luv_capture_errors(L, 0), then collect the error with
+ * luv_take_captured_error() and report it in the main state (the error object
+ * is only stored, nothing is reported while capturing).
+ */
+LUALIB_API void luv_capture_errors(lua_State* L, int enable);
+
+/* The error captured on the given Lua state as a malloc'd string, which the
+ * caller has to free, or NULL when nothing was captured.
+ */
+LUALIB_API char* luv_take_captured_error(lua_State* L);
+
+/* Whether the given Lua state has a callback error handler installed
+ */
+LUALIB_API int luv_has_errhandler(lua_State* L);
+
 typedef struct {
   uv_loop_t*   loop;        /* main loop */
   lua_State*   L;           /* main thread,ensure coroutines works */

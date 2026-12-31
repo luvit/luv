@@ -722,6 +722,12 @@ static void luv_req_init(lua_State* L) {
   lua_pop(L, 1);
 }
 
+// Registry key of the error captured instead of being reported, see
+// luv_capture_errors()
+static const char* luv_capture_key = "luv_callback_error_capture";
+// Registry key of the handler that capturing temporarily replaces
+static const char* luv_captured_handler_key = "luv_callback_error_saved";
+
 // Registry key of the Lua side callback error handler
 static const char* luv_errhandler_key = "luv_callback_error_handler";
 
@@ -779,6 +785,67 @@ static int luv_set_callback_error_handler(lua_State* L) {
   }
   lua_setfield(L, LUA_REGISTRYINDEX, luv_errhandler_key);
   return 1;
+}
+
+// Error handler used while a work or thread callback runs. Such a callback
+// runs on a Lua state that is not the one that installed a handler, and it may
+// even run on another thread, so the error cannot be handed over here: it is
+// stored in the registry and carried over to the main state instead (see
+// luv_after_work_cb() and luv_thread_exit_cb()).
+static int luv_capture_errhandler(lua_State* L) {
+  lua_settop(L, 1);
+  lua_pushvalue(L, 1);
+  lua_setfield(L, LUA_REGISTRYINDEX, luv_capture_key);
+  return 0;
+}
+
+// Start (enable != 0) or stop capturing the errors raised on the given Lua
+// state instead of reporting them. The handler that capturing replaces is
+// remembered, so that stopping restores it. Errors are collected with
+// luv_take_captured_error().
+LUALIB_API void luv_capture_errors(lua_State* L, int enable) {
+  if (enable) {
+    lua_getfield(L, LUA_REGISTRYINDEX, luv_errhandler_key);
+    lua_setfield(L, LUA_REGISTRYINDEX, luv_captured_handler_key);
+    lua_pushcfunction(L, luv_capture_errhandler);
+  } else {
+    lua_getfield(L, LUA_REGISTRYINDEX, luv_captured_handler_key);
+    lua_pushnil(L);
+    lua_setfield(L, LUA_REGISTRYINDEX, luv_captured_handler_key);
+  }
+  lua_setfield(L, LUA_REGISTRYINDEX, luv_errhandler_key);
+}
+
+// Return the error captured on the given Lua state as a malloc'd string and
+// forget it, or NULL when nothing was captured. The caller owns the string.
+LUALIB_API char* luv_take_captured_error(lua_State* L) {
+  char* err = NULL;
+  size_t len;
+  const char* msg;
+
+  lua_getfield(L, LUA_REGISTRYINDEX, luv_capture_key);
+  if (!lua_isnil(L, -1)) {
+    msg = luaL_tolstring(L, -1, &len);
+    err = malloc(len + 1);
+    if (err) {
+      memcpy(err, msg, len);
+      err[len] = '\0';
+    }
+    lua_pop(L, 1); // Remove the string pushed by luaL_tolstring()
+    lua_pushnil(L);
+    lua_setfield(L, LUA_REGISTRYINDEX, luv_capture_key);
+  }
+  lua_pop(L, 1); // Remove the captured error object, or the nil
+  return err;
+}
+
+// Whether the given Lua state has a callback error handler installed
+LUALIB_API int luv_has_errhandler(lua_State* L) {
+  int has;
+  lua_getfield(L, LUA_REGISTRYINDEX, luv_errhandler_key);
+  has = !lua_isnil(L, -1);
+  lua_pop(L, 1);
+  return has;
 }
 
 // Call lua function, will pop nargs values from top of vm stack and push some
