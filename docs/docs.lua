@@ -3266,7 +3266,12 @@ local doc = {
               }),
             },
             cb_err({
-              { 'filename', 'string' },
+              {
+                'filename',
+                opt_str,
+                '(relative to the watched directory for directory watches; '
+                  .. '`nil` if the file name could not be determined)',
+              },
               { 'events', table({ { 'change', opt_bool }, { 'rename', opt_bool } }) },
             }),
           },
